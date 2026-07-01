@@ -159,6 +159,7 @@ namespace NetInterpolation
         /// </summary>
         public void Clear()
         {
+            Array.Clear(_buffer, 0, _buffer.Length);
             _totalAdded = 0;
             _timeSync = default;
             _adaptiveJitterBuffer = default;
