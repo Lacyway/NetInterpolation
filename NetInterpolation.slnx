@@ -1,3 +1,4 @@
 <Solution>
   <Project Path="NetInterpolation/NetInterpolation.csproj" />
+  <Project Path="NetInterpolation.Tests/NetInterpolation.Tests.csproj" />
 </Solution>
