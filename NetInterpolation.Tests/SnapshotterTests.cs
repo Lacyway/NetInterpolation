@@ -77,6 +77,24 @@ namespace NetInterpolation.Tests
             Assert.AreEqual(0.0, sync.SmoothOffset);
             Assert.AreEqual(0.2d, sync.Alpha);
         }
+
+        [TestMethod]
+        public void IgnoresNonFiniteSamples()
+        {
+            var sync = new TimeSyncEMA(0.1d);
+
+            sync.Update(double.NaN, 1.0);
+            sync.Update(1.0, double.PositiveInfinity);
+            Assert.IsFalse(sync.IsInitialized);
+            Assert.AreEqual(0.0, sync.SmoothOffset);
+
+            sync.Update(100.0, 10.0);
+            Assert.AreEqual(90.0, sync.SmoothOffset, 1e-9);
+
+            sync.Update(double.NaN, 10.05);
+            sync.Update(100.1, double.NegativeInfinity);
+            Assert.AreEqual(90.0, sync.SmoothOffset, 1e-9);
+        }
     }
 
     [TestClass]
@@ -146,6 +164,36 @@ namespace NetInterpolation.Tests
             Assert.AreEqual(0.0, jitter.CurrentJitter);
             Assert.AreEqual(0.03d, jitter.BaseDelay);
             Assert.AreEqual(0.15d, jitter.MaxDelay);
+        }
+
+        [TestMethod]
+        public void DoesNotWindUpPastMaxDelayHeadroom()
+        {
+            var jitter = new AdaptiveJitterBuffer(0.05d, 0.25d);
+
+            // Simulate a 5-second stall that would otherwise wind _currentJitter up to ~1.0s
+            jitter.Update(5.05d, 0.05d);
+
+            Assert.AreEqual(0.20d, jitter.CurrentJitter, 1e-6);
+            Assert.AreEqual(0.25d, jitter.CurrentDelay, 1e-6);
+
+            // Next clean packet must begin shrinking CurrentDelay immediately instead of staying stuck at MaxDelay
+            jitter.Update(0.05d, 0.05d);
+            Assert.IsTrue(jitter.CurrentDelay < 0.25d);
+        }
+
+        [TestMethod]
+        public void IgnoresNonFiniteDeltas()
+        {
+            var jitter = new AdaptiveJitterBuffer(0.05d, 0.25d);
+            jitter.Update(0.15d, 0.05d);
+            double expected = jitter.CurrentJitter;
+
+            jitter.Update(double.NaN, 0.05d);
+            jitter.Update(0.05d, double.PositiveInfinity);
+
+            Assert.AreEqual(expected, jitter.CurrentJitter, 1e-9);
+            Assert.IsFalse(double.IsNaN(jitter.CurrentDelay));
         }
     }
 
@@ -399,6 +447,102 @@ namespace NetInterpolation.Tests
             Assert.AreEqual(0.0, s.SmoothOffset);
             Assert.AreEqual(0.0, s.CurrentJitter);
             Assert.AreEqual(32, s.Capacity);
+        }
+
+        [TestMethod]
+        public void ConstructorRejectsInvalidMaxExtrapolationTime()
+        {
+            Assert.ThrowsException<ArgumentOutOfRangeException>(() => new Snapshotter<TestSnapshot>(32, maxExtrapolationTime: -0.01));
+            Assert.ThrowsException<ArgumentOutOfRangeException>(() => new Snapshotter<TestSnapshot>(32, maxExtrapolationTime: double.NaN));
+        }
+
+        [TestMethod]
+        public void DropsNonFiniteSnapshots()
+        {
+            var s = new Snapshotter<TestSnapshot>(32);
+
+            // Bad first packets must not initialize or poison the buffer
+            s.AddSnapshot(new TestSnapshot(double.NaN, 1.0));
+            s.AddSnapshot(new TestSnapshot(10.0, double.PositiveInfinity));
+            Assert.AreEqual(0, s.Count);
+
+            s.AddSnapshot(new TestSnapshot(10.00, 1.00));
+            s.AddSnapshot(new TestSnapshot(double.NaN, 1.05));
+            s.AddSnapshot(new TestSnapshot(10.05, double.NaN));
+            s.AddSnapshot(new TestSnapshot(double.PositiveInfinity, 1.05));
+            Assert.AreEqual(1, s.Count);
+
+            s.AddSnapshot(new TestSnapshot(10.05, 1.05));
+            Assert.AreEqual(2, s.Count);
+            Assert.AreEqual(9.0, s.SmoothOffset, 1e-9);
+            Assert.AreEqual(0.0, s.CurrentJitter, 1e-9);
+        }
+
+        [TestMethod]
+        public void NonFiniteLocalTimeReturnsStale()
+        {
+            var s = new Snapshotter<TestSnapshot>(32, baseDelay: 0.05, maxDelay: 0.25);
+            s.AddSnapshot(new TestSnapshot(10.00, 1.00));
+            s.AddSnapshot(new TestSnapshot(10.05, 1.05));
+
+            Assert.AreEqual(EBufferState.Stale, s.GetInterpolationIndices(double.NaN, out _, out _, out _));
+            Assert.AreEqual(EBufferState.Stale, s.GetInterpolationIndices(double.PositiveInfinity, out _, out _, out _));
+            Assert.AreEqual(EBufferState.Stale, s.GetInterpolationIndices(double.NegativeInfinity, out _, out _, out _));
+        }
+
+        [TestMethod]
+        public void RenderTimeNeverStepsBackwardsOnJitterSpike()
+        {
+            var s = new Snapshotter<TestSnapshot>(32, baseDelay: 0.05, maxDelay: 0.25);
+
+            // Steady stream: offset = 9.0, delay = 0.05 -> renderTime = localTime + 8.95
+            s.AddSnapshot(new TestSnapshot(10.00, 1.00, 0f));
+            s.AddSnapshot(new TestSnapshot(10.05, 1.05, 10f));
+            s.AddSnapshot(new TestSnapshot(10.10, 1.10, 20f));
+            s.AddSnapshot(new TestSnapshot(10.15, 1.15, 30f));
+
+            // Frame 1 at localTime = 1.17 -> renderTime = 10.12 (between 10.10 and 10.15, t = 0.4)
+            var state1 = s.GetInterpolationIndices(1.17, out int from1, out int to1, out float t1);
+            Assert.AreEqual(EBufferState.Interpolating, state1);
+            double sampledTime1 = s.GetSnapshot(from1).RemoteTime + ((s.GetSnapshot(to1).RemoteTime - s.GetSnapshot(from1).RemoteTime) * t1);
+
+            // Late packet arrives 150ms late: lowers SmoothOffset and increases CurrentDelay
+            s.AddSnapshot(new TestSnapshot(10.20, 1.35, 40f));
+
+            // Frame 2 one 60fps tick later: raw renderTime would drop below sampledTime1 without monotonic clamping
+            var state2 = s.GetInterpolationIndices(1.186, out int from2, out int to2, out float t2);
+            Assert.AreEqual(EBufferState.Interpolating, state2);
+            double sampledTime2 = s.GetSnapshot(from2).RemoteTime + ((s.GetSnapshot(to2).RemoteTime - s.GetSnapshot(from2).RemoteTime) * t2);
+
+            Assert.IsTrue(sampledTime2 >= sampledTime1 - 1e-5, $"Expected renderTime not to step backwards ({sampledTime2} < {sampledTime1}).");
+
+            // Once localTime advances past the extra delay (1.25 + 8.985 - 0.08 = 10.155), playback resumes moving forward
+            var state3 = s.GetInterpolationIndices(1.25, out int from3, out int to3, out float t3);
+            Assert.AreEqual(EBufferState.Interpolating, state3);
+            double sampledTime3 = s.GetSnapshot(from3).RemoteTime + ((s.GetSnapshot(to3).RemoteTime - s.GetSnapshot(from3).RemoteTime) * t3);
+            Assert.IsTrue(sampledTime3 > sampledTime2);
+        }
+
+        [TestMethod]
+        public void ClearResetsMonotonicRenderTime()
+        {
+            var s = new Snapshotter<TestSnapshot>(32, baseDelay: 0.05, maxDelay: 0.25);
+            s.AddSnapshot(new TestSnapshot(100.00, 10.00));
+            s.AddSnapshot(new TestSnapshot(100.05, 10.05));
+
+            Assert.AreEqual(EBufferState.Interpolating, s.GetInterpolationIndices(10.075, out _, out _, out _));
+
+            s.Clear();
+
+            // Re-populate with lower timestamps (e.g., new raid/session)
+            s.AddSnapshot(new TestSnapshot(1.00, 0.00));
+            s.AddSnapshot(new TestSnapshot(1.05, 0.05));
+
+            var state = s.GetInterpolationIndices(0.075, out int from, out int to, out float t);
+            Assert.AreEqual(EBufferState.Interpolating, state);
+            Assert.AreEqual(1.00, s.GetSnapshot(from).RemoteTime, 1e-6);
+            Assert.AreEqual(1.05, s.GetSnapshot(to).RemoteTime, 1e-6);
+            Assert.AreEqual(0.5f, t, 1e-4f);
         }
     }
 }

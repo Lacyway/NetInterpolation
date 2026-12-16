@@ -100,12 +100,23 @@ namespace NetInterpolation
             // high variance indicates an unstable network path (jitter)
             var variance = Math.Abs(packetArrivalDeltaTime - expectedTickDelta);
 
+            // ignore non-finite deltas so a bad timestamp can't poison the EMA
+            if (double.IsNaN(variance) || double.IsInfinity(variance))
+            {
+                return;
+            }
+
             // asymmetric exponential moving average
             // if variance is increasing (spike), use a high alpha (0.2) to expand the buffer quickly
             // if variance is decreasing (recovery), use a low alpha (0.01) to shrink the buffer slowly
             var alpha = variance > _currentJitter ? 0.2d : 0.01d;
 
-            _currentJitter += alpha * (variance - _currentJitter);
+            var nextJitter = _currentJitter + (alpha * (variance - _currentJitter));
+
+            // clamp jitter to the usable headroom so a huge spike doesn't wind up past MaxDelay
+            // and leave the buffer stuck at max latency for seconds during recovery
+            var maxJitter = MaxDelay - BaseDelay;
+            _currentJitter = nextJitter > maxJitter ? maxJitter : nextJitter;
         }
 
         /// <summary>

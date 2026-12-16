@@ -26,6 +26,9 @@ namespace NetInterpolation
         /// <summary> Contiguous memory block of snapshots to maximize CPU L1/L2 cache hits. </summary>
         private readonly T[] _buffer;
 
+        /// <summary> Parallel array of remote timestamps so binary search stays in L1 cache without touching large structs. </summary>
+        private readonly double[] _remoteTimes;
+
         /// <summary> Clock synchronization manager. </summary>
         private TimeSyncEMA _timeSync;
 
@@ -34,6 +37,13 @@ namespace NetInterpolation
 
         /// <summary> Maximum duration allowed for extrapolation before declaring the state stale. </summary>
         private readonly double _maxExtrapolationTime;
+
+        /// <summary> Local arrival timestamp of the newest snapshot, cached to avoid reading back from _buffer. </summary>
+        private double _lastLocalTime;
+
+        /// <summary> Last valid render time returned by GetInterpolationIndices, used to prevent backwards jumps on jitter spikes. </summary>
+        private double _lastRenderTime;
+        private bool _hasLastRenderTime;
 
         /// <summary> Total number of snapshots added over the lifetime of this object. Used to calculate ring indices. </summary>
         private int _totalAdded;
@@ -64,7 +74,8 @@ namespace NetInterpolation
                 throw new ArgumentException("Capacity must be a power of two and at least 2.", nameof(capacity));
             }
 
-            if (maxExtrapolationTime < 0d)
+            // negated >= check rejects both negative values and NaN
+            if (!(maxExtrapolationTime >= 0d))
             {
                 throw new ArgumentOutOfRangeException(nameof(maxExtrapolationTime), "Max extrapolation time cannot be negative.");
             }
@@ -72,6 +83,7 @@ namespace NetInterpolation
             _capacity = capacity;
             _mask = capacity - 1;
             _buffer = new T[capacity];
+            _remoteTimes = new double[capacity];
             _timeSync = new TimeSyncEMA();
             _adaptiveJitterBuffer = new AdaptiveJitterBuffer(baseDelay, maxDelay);
             _maxExtrapolationTime = maxExtrapolationTime;
@@ -111,38 +123,52 @@ namespace NetInterpolation
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void AddSnapshot(in T snapshot)
         {
+            // cache timestamps once to avoid repeated interface calls and defensive struct copies on 'in T'
+            var remoteTime = snapshot.RemoteTime;
+            var localTime = snapshot.LocalTime;
+
+            // drop non-finite timestamps so a bad packet can't poison the buffer or EMA state
+            if (double.IsNaN(remoteTime) || double.IsInfinity(remoteTime) ||
+                double.IsNaN(localTime) || double.IsInfinity(localTime))
+            {
+                return;
+            }
+
             if (_totalAdded > 0)
             {
                 var newestIdx = (_totalAdded - 1) & _mask;
-                ref readonly var newestSnap = ref _buffer[newestIdx];
+                var newestRemoteTime = _remoteTimes[newestIdx];
 
                 // sequence validation: drop out-of-order or duplicate packets
-                if (snapshot.RemoteTime <= newestSnap.RemoteTime)
+                if (!(remoteTime > newestRemoteTime))
                 {
                     return;
                 }
 
                 // calculate physical arrival delta vs remote tick delta
-                var localDelta = snapshot.LocalTime - newestSnap.LocalTime;
-                var remoteDelta = snapshot.RemoteTime - newestSnap.RemoteTime;
+                var localDelta = localTime - _lastLocalTime;
+                var remoteDelta = remoteTime - newestRemoteTime;
 
                 // update the jitter variance
                 _adaptiveJitterBuffer.Update(localDelta, remoteDelta);
             }
 
             // O(1) insertion: direct write to the masked index
-            _buffer[_totalAdded & _mask] = snapshot;
+            var writeIdx = _totalAdded & _mask;
+            _buffer[writeIdx] = snapshot;
+            _remoteTimes[writeIdx] = remoteTime;
+            _lastLocalTime = localTime;
             _totalAdded++;
 
             // update the EMA Offset (ServerTime - LocalTime) to synchronize the playback timeline
-            _timeSync.Update(snapshot.RemoteTime, snapshot.LocalTime);
+            _timeSync.Update(remoteTime, localTime);
         }
 
         /// <summary>
         /// Identifies the two snapshots surrounding the calculated render time. <br/>
         /// Returns indices instead of struct copies to prioritize CPU speed.
         /// </summary>
-        /// <param name="localTime">Current local system time (usually <see cref="Time.unscaledTimeAsDouble"/>).</param>
+        /// <param name="localTime">Current local system time (usually <c>Time.unscaledTimeAsDouble</c>).</param>
         /// <param name="fromIdx">The index of the snapshot immediately before the render time.</param>
         /// <param name="toIdx">The index of the snapshot immediately after the render time.</param>
         /// <param name="t">The 0-1 interpolation factor (lerp amount) between the two snapshots.</param>
@@ -155,46 +181,66 @@ namespace NetInterpolation
             var count = Math.Min(_totalAdded, _capacity);
             if (count < 2)
             {
+                _hasLastRenderTime = false;
                 return EBufferState.Stale;
             }
 
             // consume the dynamic delay from the AdaptiveJitterBuffer
             var renderTime = localTime + _timeSync.SmoothOffset - _adaptiveJitterBuffer.CurrentDelay;
 
+            // guard against non-finite localTime before updating monotonic state
+            if (double.IsNaN(renderTime) || double.IsInfinity(renderTime))
+            {
+                _hasLastRenderTime = false;
+                return EBufferState.Stale;
+            }
+
+            // clamp renderTime monotonically so jitter spikes (which lower SmoothOffset and raise CurrentDelay)
+            // briefly hold playback instead of snapping entities backwards
+            if (_hasLastRenderTime && renderTime < _lastRenderTime)
+            {
+                renderTime = _lastRenderTime;
+            }
+
             var newestIdx = (_totalAdded - 1) & _mask;
-            ref readonly var newestSnap = ref _buffer[newestIdx];
+            var newestRemoteTime = _remoteTimes[newestIdx];
 
             // check if we need to extrapolate before searching
-            if (renderTime > newestSnap.RemoteTime)
+            if (renderTime > newestRemoteTime)
             {
-                var timeSinceNewest = renderTime - newestSnap.RemoteTime;
+                var timeSinceNewest = renderTime - newestRemoteTime;
 
                 // hard limit extrapolation. beyond this, predictions diverge too far from reality.
                 if (timeSinceNewest > _maxExtrapolationTime)
                 {
+                    _hasLastRenderTime = false;
                     return EBufferState.Stale;
                 }
 
+                _lastRenderTime = renderTime;
+                _hasLastRenderTime = true;
                 fromIdx = newestIdx; // use this index's data + velocity * timeSinceNewest
                 t = (float)timeSinceNewest;
                 return EBufferState.Extrapolating;
             }
 
             var oldestIdx = _totalAdded < _capacity ? 0 : (_totalAdded & _mask);
-            ref readonly var oldestSnap = ref _buffer[oldestIdx];
+            var oldestRemoteTime = _remoteTimes[oldestIdx];
 
             // O(1) stale pre-check: if renderTime is older than our oldest buffered snapshot
-            if (renderTime < oldestSnap.RemoteTime)
+            if (!(renderTime >= oldestRemoteTime))
             {
+                _hasLastRenderTime = false;
                 return EBufferState.Stale;
             }
 
+            // binary search over the compact _remoteTimes array to avoid touching large T structs
             var low = 0;
             var high = count - 1;
             while (low < high)
             {
                 var mid = (low + high) >> 1;
-                if (_buffer[(oldestIdx + mid) & _mask].RemoteTime < renderTime)
+                if (_remoteTimes[(oldestIdx + mid) & _mask] < renderTime)
                 {
                     low = mid + 1;
                 }
@@ -204,7 +250,10 @@ namespace NetInterpolation
                 }
             }
 
-            // boundary edge case: if low == 0, renderTime exactly equals oldestSnap.RemoteTime
+            _lastRenderTime = renderTime;
+            _hasLastRenderTime = true;
+
+            // boundary edge case: if low == 0, renderTime exactly equals oldestRemoteTime
             if (low == 0)
             {
                 fromIdx = oldestIdx;
@@ -216,14 +265,13 @@ namespace NetInterpolation
             fromIdx = (oldestIdx + low - 1) & _mask;
             toIdx = (oldestIdx + low) & _mask;
 
-            // access via ref readonly to avoid stack-copying the large ISnapshot structs
-            ref readonly var snapFrom = ref _buffer[fromIdx];
-            ref readonly var snapTo = ref _buffer[toIdx];
+            var fromRemoteTime = _remoteTimes[fromIdx];
+            var toRemoteTime = _remoteTimes[toIdx];
 
-            var range = snapTo.RemoteTime - snapFrom.RemoteTime;
+            var range = toRemoteTime - fromRemoteTime;
             if (range > 0d)
             {
-                var factor = (float)((renderTime - snapFrom.RemoteTime) / range);
+                var factor = (float)((renderTime - fromRemoteTime) / range);
                 t = factor < 0f ? 0f : (factor > 1f ? 1f : factor);
             }
             else
@@ -251,7 +299,11 @@ namespace NetInterpolation
         public void Clear()
         {
             Array.Clear(_buffer, 0, _buffer.Length);
+            Array.Clear(_remoteTimes, 0, _remoteTimes.Length);
             _totalAdded = 0;
+            _lastLocalTime = 0d;
+            _lastRenderTime = 0d;
+            _hasLastRenderTime = false;
             _timeSync.Reset();
             _adaptiveJitterBuffer.Reset();
         }
