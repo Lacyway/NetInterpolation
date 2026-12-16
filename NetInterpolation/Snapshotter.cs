@@ -127,13 +127,6 @@ namespace NetInterpolation
             var remoteTime = snapshot.RemoteTime;
             var localTime = snapshot.LocalTime;
 
-            // drop non-finite timestamps so a bad packet can't poison the buffer or EMA state
-            if (double.IsNaN(remoteTime) || double.IsInfinity(remoteTime) ||
-                double.IsNaN(localTime) || double.IsInfinity(localTime))
-            {
-                return;
-            }
-
             if (_totalAdded > 0)
             {
                 var newestIdx = (_totalAdded - 1) & _mask;
@@ -187,13 +180,6 @@ namespace NetInterpolation
 
             // consume the dynamic delay from the AdaptiveJitterBuffer
             var renderTime = localTime + _timeSync.SmoothOffset - _adaptiveJitterBuffer.CurrentDelay;
-
-            // guard against non-finite localTime before updating monotonic state
-            if (double.IsNaN(renderTime) || double.IsInfinity(renderTime))
-            {
-                _hasLastRenderTime = false;
-                return EBufferState.Stale;
-            }
 
             // clamp renderTime monotonically so jitter spikes (which lower SmoothOffset and raise CurrentDelay)
             // briefly hold playback instead of snapping entities backwards

@@ -77,24 +77,6 @@ namespace NetInterpolation.Tests
             Assert.AreEqual(0.0, sync.SmoothOffset);
             Assert.AreEqual(0.2d, sync.Alpha);
         }
-
-        [TestMethod]
-        public void IgnoresNonFiniteSamples()
-        {
-            var sync = new TimeSyncEMA(0.1d);
-
-            sync.Update(double.NaN, 1.0);
-            sync.Update(1.0, double.PositiveInfinity);
-            Assert.IsFalse(sync.IsInitialized);
-            Assert.AreEqual(0.0, sync.SmoothOffset);
-
-            sync.Update(100.0, 10.0);
-            Assert.AreEqual(90.0, sync.SmoothOffset, 1e-9);
-
-            sync.Update(double.NaN, 10.05);
-            sync.Update(100.1, double.NegativeInfinity);
-            Assert.AreEqual(90.0, sync.SmoothOffset, 1e-9);
-        }
     }
 
     [TestClass]
@@ -180,20 +162,6 @@ namespace NetInterpolation.Tests
             // Next clean packet must begin shrinking CurrentDelay immediately instead of staying stuck at MaxDelay
             jitter.Update(0.05d, 0.05d);
             Assert.IsTrue(jitter.CurrentDelay < 0.25d);
-        }
-
-        [TestMethod]
-        public void IgnoresNonFiniteDeltas()
-        {
-            var jitter = new AdaptiveJitterBuffer(0.05d, 0.25d);
-            jitter.Update(0.15d, 0.05d);
-            double expected = jitter.CurrentJitter;
-
-            jitter.Update(double.NaN, 0.05d);
-            jitter.Update(0.05d, double.PositiveInfinity);
-
-            Assert.AreEqual(expected, jitter.CurrentJitter, 1e-9);
-            Assert.IsFalse(double.IsNaN(jitter.CurrentDelay));
         }
     }
 
@@ -454,28 +422,6 @@ namespace NetInterpolation.Tests
         {
             Assert.ThrowsException<ArgumentOutOfRangeException>(() => new Snapshotter<TestSnapshot>(32, maxExtrapolationTime: -0.01));
             Assert.ThrowsException<ArgumentOutOfRangeException>(() => new Snapshotter<TestSnapshot>(32, maxExtrapolationTime: double.NaN));
-        }
-
-        [TestMethod]
-        public void DropsNonFiniteSnapshots()
-        {
-            var s = new Snapshotter<TestSnapshot>(32);
-
-            // Bad first packets must not initialize or poison the buffer
-            s.AddSnapshot(new TestSnapshot(double.NaN, 1.0));
-            s.AddSnapshot(new TestSnapshot(10.0, double.PositiveInfinity));
-            Assert.AreEqual(0, s.Count);
-
-            s.AddSnapshot(new TestSnapshot(10.00, 1.00));
-            s.AddSnapshot(new TestSnapshot(double.NaN, 1.05));
-            s.AddSnapshot(new TestSnapshot(10.05, double.NaN));
-            s.AddSnapshot(new TestSnapshot(double.PositiveInfinity, 1.05));
-            Assert.AreEqual(1, s.Count);
-
-            s.AddSnapshot(new TestSnapshot(10.05, 1.05));
-            Assert.AreEqual(2, s.Count);
-            Assert.AreEqual(9.0, s.SmoothOffset, 1e-9);
-            Assert.AreEqual(0.0, s.CurrentJitter, 1e-9);
         }
 
         [TestMethod]

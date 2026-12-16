@@ -68,12 +68,6 @@ namespace NetInterpolation
             // calculate the raw delta between the two clocks
             var currentOffset = serverTime - localTime;
 
-            // ignore non-finite samples so a bad timestamp can't poison the clock offset
-            if (double.IsNaN(currentOffset) || double.IsInfinity(currentOffset))
-            {
-                return;
-            }
-
             // initialize the EMA with the first sample to avoid starting from zero
             if (!_initialized)
             {

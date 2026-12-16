@@ -100,12 +100,6 @@ namespace NetInterpolation
             // high variance indicates an unstable network path (jitter)
             var variance = Math.Abs(packetArrivalDeltaTime - expectedTickDelta);
 
-            // ignore non-finite deltas so a bad timestamp can't poison the EMA
-            if (double.IsNaN(variance) || double.IsInfinity(variance))
-            {
-                return;
-            }
-
             // asymmetric exponential moving average
             // if variance is increasing (spike), use a high alpha (0.2) to expand the buffer quickly
             // if variance is decreasing (recovery), use a low alpha (0.01) to shrink the buffer slowly
